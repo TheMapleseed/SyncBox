@@ -1,0 +1,20 @@
+publisher {
+    key-path "publisher.key"
+    salt "stable"
+    republish-interval-secs 3600
+}
+
+dht {
+    bootstrap "router.bittorrent.com:6881"
+    bootstrap "dht.transmissionbt.com:6881"
+}
+
+release {
+    name "syncbox"
+    version "1.0.0"
+    channel "stable"
+    size 123456
+    sha256 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    url "https://cdn.example/syncbox-1.0.0.zip"
+    url "https://mirror.example/syncbox-1.0.0.zip"
+}

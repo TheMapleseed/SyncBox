@@ -1,0 +1,59 @@
+[package]
+name = "syncbox"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Hybrid software update library: BEP 44 DHT discovery of signed release metadata, then HTTPS/HTTP3 binary download."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["dht", "bep44", "updates", "http3", "ed25519"]
+categories = ["network-programming", "cryptography"]
+
+[lib]
+name = "syncbox"
+path = "src/lib.rs"
+
+[[bin]]
+name = "syncbox"
+path = "src/bin/syncbox.rs"
+
+[dependencies]
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.3"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+hex = "0.4"
+http = "1"
+kdl = { version = "6.7", default-features = false }
+mainline = "8"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+url = "2"
+webpki-roots = "1"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+rcgen = "0.14"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

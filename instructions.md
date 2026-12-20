@@ -1,0 +1,1 @@
+DHT for Discovery Only (Hybrid): Use BEP 44 in the DHT strictly to look up the latest signed version metadata, then download the actual binary over standard HTTPS with HTTP3 from a CDN or object storage. Customers never join a public swarm, so their IPs stay private, and you still get decentralized, censorship-resistant update discovery without XML.

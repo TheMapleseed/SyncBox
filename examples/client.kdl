@@ -1,0 +1,16 @@
+client {
+    publisher-key "0000000000000000000000000000000000000000000000000000000000000000"
+    salt "stable"
+    expected-name "syncbox"
+    expected-channel "stable"
+    state-path "syncbox-state.kdl"
+    download-path "updates/syncbox.zip"
+    http3-fallback #true
+    timeout-secs 120
+    max-bytes 2147483648
+}
+
+dht {
+    bootstrap "router.bittorrent.com:6881"
+    bootstrap "dht.transmissionbt.com:6881"
+}
