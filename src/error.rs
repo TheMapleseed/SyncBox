@@ -65,3 +65,14 @@ pub enum Error {
     #[error("invalid path: {0}")]
     Path(PathBuf),
 }
+
+impl Error {
+    /// Return true when a later retry can keep the checkpoint and try again.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(_) | Self::Dht(_) | Self::Download(_) | Self::NotFound | Self::Integrity(_)
+        )
+    }
+}

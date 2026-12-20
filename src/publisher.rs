@@ -135,6 +135,11 @@ impl Publisher {
     ///
     /// Returns the first republish error.
     pub async fn republish_loop(&mut self, interval: Duration) -> Result<()> {
+        if interval.is_zero() {
+            return Err(Error::Config(
+                "republish interval must be greater than 0".into(),
+            ));
+        }
         let mut consecutive_failures = 0_u32;
         loop {
             match self.republish().await {

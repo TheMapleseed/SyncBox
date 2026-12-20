@@ -13,6 +13,7 @@ fn test_dht(bootstrap: Vec<String>) -> DhtConfig {
         bootstrap_timeout: Duration::from_secs(10),
         lookup_timeout: Duration::from_secs(15),
         retries: 3,
+        serve: false,
     }
 }
 

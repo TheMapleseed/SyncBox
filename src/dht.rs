@@ -3,8 +3,8 @@
 use crate::error::{Error, Result};
 use crate::keys::{PublicKey, PublisherKey, normalize_salt};
 use crate::metadata::{Release, ReleaseSpec, decode_release, encode_release, now_unix};
-use mainline::{Dht, MutableItem};
-use std::net::Ipv4Addr;
+use mainline::{Dht, MutableItem, RequestFilter, RequestSpecific, ServerSettings};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 /// DHT bootstrap and bind settings.
@@ -20,6 +20,11 @@ pub struct DhtConfig {
     pub lookup_timeout: Duration,
     /// Number of attempts for lookup and publish operations.
     pub retries: u32,
+    /// When true, answer and store DHT requests after the node is reachable.
+    ///
+    /// The default keeps the node query-only so update clients do not store
+    /// other peers' records or announce torrents.
+    pub serve: bool,
 }
 
 impl Default for DhtConfig {
@@ -30,7 +35,17 @@ impl Default for DhtConfig {
             bootstrap_timeout: Duration::from_secs(45),
             lookup_timeout: Duration::from_secs(30),
             retries: 3,
+            serve: false,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct QueryOnlyFilter;
+
+impl RequestFilter for QueryOnlyFilter {
+    fn allow_request(&self, _request: &RequestSpecific, _from: SocketAddrV4) -> bool {
+        false
     }
 }
 
@@ -51,8 +66,21 @@ impl DhtNode {
     ///
     /// Returns [`Error::Dht`] when the socket cannot bind or bootstrap fails.
     pub async fn start(config: &DhtConfig) -> Result<Self> {
+        if config.bootstrap_timeout.is_zero() || config.lookup_timeout.is_zero() {
+            return Err(Error::Config(
+                "DHT bootstrap and lookup timeouts must be greater than 0".into(),
+            ));
+        }
         let mut builder = Dht::builder();
         builder.bind_address(config.bind_address);
+        if config.serve {
+            builder.server_mode();
+        } else {
+            builder.server_settings(ServerSettings {
+                filter: Box::new(QueryOnlyFilter),
+                ..ServerSettings::default()
+            });
+        }
         if let Some(bootstrap) = &config.bootstrap {
             let refs: Vec<&str> = bootstrap.iter().map(String::as_str).collect();
             builder.bootstrap(&refs);
@@ -146,10 +174,15 @@ impl DhtNode {
         salt: Option<&[u8]>,
         item: &MutableItem,
     ) -> Result<()> {
-        let _ = normalize_salt(salt)?;
+        let salt = normalize_salt(salt)?;
         if item.key() != public_key.as_bytes() {
             return Err(Error::Verify(
                 "cannot republish an item for a different publisher key".into(),
+            ));
+        }
+        if item.salt() != salt.as_deref() {
+            return Err(Error::Verify(
+                "cannot republish an item with a different salt".into(),
             ));
         }
         let mut last_err = Error::Dht("republish failed".into());
@@ -182,6 +215,11 @@ impl DhtNode {
         if item.key() != public_key.as_bytes() {
             return Err(Error::Verify(
                 "DHT item public key does not match the pinned publisher key".into(),
+            ));
+        }
+        if item.salt() != salt {
+            return Err(Error::Verify(
+                "DHT item salt does not match the requested salt".into(),
             ));
         }
         let release = decode_release(item.value(), item.seq())?;

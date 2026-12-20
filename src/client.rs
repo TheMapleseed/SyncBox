@@ -23,7 +23,7 @@ pub enum UpdateCheck {
     },
 }
 
-/// Discovers signed releases on the DHT and downloads them over HTTPS/HTTP3.
+/// Discovers signed releases on the DHT and downloads them over HTTP/3.
 pub struct Client {
     dht: DhtNode,
     public_key: PublicKey,
@@ -126,6 +126,11 @@ impl ClientBuilder {
         {
             installed_seq = installed_seq.max(state.seq);
         }
+        if self.download.retry_interval.is_zero() {
+            return Err(Error::Config(
+                "retry interval must be greater than 0".into(),
+            ));
+        }
         let dht = DhtNode::start(&self.dht).await?;
         Ok(Client {
             dht,
@@ -165,6 +170,7 @@ impl Client {
             enforce_rollback(state.as_ref(), &release)?;
         }
         self.enforce_identity(&release)?;
+        crate::metadata::enforce_allowed_hosts(&release.urls, &self.download.allowed_hosts)?;
         Ok(release)
     }
 
@@ -202,8 +208,9 @@ impl Client {
             });
         }
         self.enforce_identity(release)?;
+        crate::metadata::enforce_allowed_hosts(&release.urls, &self.download.allowed_hosts)?;
         let latest = self.discover().await?;
-        if latest.seq != release.seq || latest.sha256 != release.sha256 {
+        if !same_signed_release(&latest, release) {
             return Err(Error::Verify(
                 "release no longer matches the current signed DHT record".into(),
             ));
@@ -218,6 +225,8 @@ impl Client {
 
     /// Check for an update and download it when the signed sequence is newer.
     ///
+    /// A failed attempt keeps any checkpointed download bytes for the next try.
+    ///
     /// # Errors
     ///
     /// Returns discovery, download, or integrity errors.
@@ -229,6 +238,36 @@ impl Client {
                 Ok(Some(artifact))
             }
         }
+    }
+
+    /// Retry [`Self::update`] on the configured timer after a retryable failure.
+    ///
+    /// Download checkpoints are kept between attempts so an interrupted HTTP/3
+    /// transfer resumes instead of starting over.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable discovery, verification, or path error.
+    pub async fn update_retrying(
+        &mut self,
+        dest: impl AsRef<Path>,
+    ) -> Result<Option<VerifiedArtifact>> {
+        let dest = dest.as_ref().to_path_buf();
+        loop {
+            match self.update(&dest).await {
+                Ok(result) => return Ok(result),
+                Err(err) if err.is_retryable() => {
+                    tokio::time::sleep(self.download.retry_interval).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Return the configured retry interval.
+    #[must_use]
+    pub const fn retry_interval(&self) -> std::time::Duration {
+        self.download.retry_interval
     }
 
     /// Return the currently installed sequence number.
@@ -256,4 +295,14 @@ impl Client {
         }
         Ok(())
     }
+}
+
+fn same_signed_release(left: &Release, right: &Release) -> bool {
+    left.seq == right.seq
+        && left.sha256 == right.sha256
+        && left.size == right.size
+        && left.urls == right.urls
+        && left.name == right.name
+        && left.channel == right.channel
+        && left.version == right.version
 }

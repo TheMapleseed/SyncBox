@@ -83,8 +83,8 @@ pub fn save_state(path: impl AsRef<Path>, release: &Release) -> Result<()> {
 
 /// Reject a DHT record whose sequence is older than local state.
 ///
-/// Equal sequence numbers are accepted only when the digest matches, which
-/// covers republished copies of the same release.
+/// Equal sequence numbers are accepted only when the digest and version match,
+/// which covers republished copies of the same release.
 ///
 /// # Errors
 ///
@@ -99,7 +99,9 @@ pub fn enforce_rollback(state: Option<&SeenState>, release: &Release) -> Result<
             received: release.seq,
         });
     }
-    if release.seq == state.seq && release.sha256 != state.sha256 {
+    if release.seq == state.seq
+        && (release.sha256 != state.sha256 || release.version != state.version)
+    {
         return Err(Error::Verify(
             "DHT returned a different artifact for an already accepted sequence".into(),
         ));

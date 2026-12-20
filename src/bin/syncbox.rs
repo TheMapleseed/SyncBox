@@ -12,10 +12,7 @@ use syncbox::{
 };
 
 #[derive(Parser)]
-#[command(
-    name = "syncbox",
-    about = "DHT discovery and HTTPS/HTTP3 update downloads"
-)]
+#[command(name = "syncbox", about = "DHT discovery and HTTP/3 update downloads")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -141,18 +138,39 @@ async fn run() -> syncbox::Result<()> {
         Command::Update { config, out } => {
             let cfg = load_client_config(config)?;
             let dest = out.unwrap_or_else(|| cfg.download_path.clone());
-            let mut client = build_client(&cfg).await?;
-            match client.update(&dest).await? {
-                None => println!("up to date"),
-                Some(artifact) => {
-                    println!("downloaded {}", artifact.path.display());
-                    println!("sha256 {}", sha256_hex(&artifact.sha256));
-                    println!("via {}", artifact.http_version);
+            loop {
+                match run_update(&cfg, &dest).await {
+                    Ok(None) => {
+                        println!("up to date");
+                        break;
+                    }
+                    Ok(Some(artifact)) => {
+                        println!("downloaded {}", artifact.path.display());
+                        println!("sha256 {}", sha256_hex(&artifact.sha256));
+                        println!("via {}", artifact.http_version);
+                        break;
+                    }
+                    Err(err) if err.is_retryable() => {
+                        eprintln!(
+                            "syncbox: {err}; retrying in {}s",
+                            cfg.download.retry_interval.as_secs()
+                        );
+                        tokio::time::sleep(cfg.download.retry_interval).await;
+                    }
+                    Err(err) => return Err(err),
                 }
             }
         }
     }
     Ok(())
+}
+
+async fn run_update(
+    cfg: &syncbox::ClientConfig,
+    dest: &std::path::Path,
+) -> syncbox::Result<Option<syncbox::VerifiedArtifact>> {
+    let mut client = build_client(cfg).await?;
+    client.update(dest).await
 }
 
 async fn build_client(cfg: &syncbox::ClientConfig) -> syncbox::Result<Client> {

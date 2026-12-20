@@ -2,6 +2,8 @@ publisher {
     key-path "publisher.key"
     salt "stable"
     republish-interval-secs 3600
+    allowed-host "cdn.example"
+    allowed-host "mirror.example"
 }
 
 dht {
@@ -15,6 +17,6 @@ release {
     channel "stable"
     size 123456
     sha256 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    url "https://cdn.example/syncbox-1.0.0.zip"
-    url "https://mirror.example/syncbox-1.0.0.zip"
+    url "https://updates.cdn.example/syncbox-1.0.0.zip"
+    url "https://updates.mirror.example/syncbox-1.0.0.zip"
 }

@@ -17,17 +17,13 @@ pub struct TlsConfig {
 }
 
 impl TlsConfig {
-    /// Build a rustls client config that speaks HTTP/1.1 and HTTP/2.
+    /// Build a rustls client config that speaks HTTP/3.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Download`] when a trust anchor cannot be parsed.
     pub fn rustls_client_config(&self) -> Result<ClientConfig> {
-        install_crypto_provider();
-        client_config(
-            &self.extra_roots,
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        )
+        self.rustls_http3_config()
     }
 
     /// Build a rustls client config that speaks HTTP/3 only.
@@ -48,7 +44,7 @@ fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Install the process-wide rustls provider used by reqwest.
+/// Install the process-wide rustls provider used by TLS clients.
 pub fn install_crypto_provider() {
     INSTALL_PROVIDER.call_once(|| {
         let _ = CryptoProvider::clone(&crypto_provider()).install_default();

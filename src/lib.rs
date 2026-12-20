@@ -1,9 +1,9 @@
-//! Hybrid software updates: BEP 44 DHT discovery, then HTTPS/HTTP3 download.
+//! Hybrid software updates: BEP 44 DHT discovery, then HTTP/3 download.
 //!
 //! Customers never join a public torrent swarm. The Mainline DHT is used only
 //! to look up the latest signed release metadata. The binary itself is fetched
-//! from ordinary HTTPS hosts such as a CDN or object store, then checked
-//! against the SHA-256 digest in the signed record.
+//! over HTTP/3 from assigned HTTPS subdomains, then checked against the SHA-256
+//! digest in the signed record.
 //!
 //! # Flow
 //!
@@ -13,12 +13,15 @@
 //! 3. Publish a tiny signed payload containing the version, URL(s), and hash.
 //! 4. The client queries `SHA-1(public_key + optional_salt)`, verifies the
 //!    signature, and rejects sequence numbers older than the installed release.
-//! 5. If a newer sequence exists, download over HTTPS/HTTP3 and verify SHA-256.
+//! 5. If a newer sequence exists, download over HTTP/3 and verify SHA-256.
+//!    Interrupted downloads keep a partial file and checkpoint, then resume.
+//!    Retryable failures wait for [`DownloadOptions::retry_interval`] and try again.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 mod bencode;
+mod checkpoint;
 mod client;
 mod config;
 mod dht;
@@ -41,7 +44,7 @@ pub use hash::{hash_file, sha256_eq, sha256_from_hex, sha256_hex};
 pub use keys::{PublicKey, PublisherKey, normalize_salt};
 pub use metadata::{
     Release, ReleaseSpec, SCHEMA_VERSION, decode_release, dht_target, encode_release,
-    validate_https_url,
+    enforce_allowed_hosts, host_matches_allowed, validate_download_host, validate_https_url,
 };
 pub use publisher::{PublishOutcome, Publisher, PublisherBuilder};
 pub use state::{SeenState, load_state, save_state};

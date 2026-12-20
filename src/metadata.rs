@@ -321,15 +321,95 @@ pub fn validate_https_url(raw: &str) -> Result<Url> {
             "download URLs must not include credentials".into(),
         ));
     }
-    if url.host_str().is_none() {
+    let Some(host) = url.host_str() else {
         return Err(Error::Url("download URLs must include a host".into()));
-    }
+    };
+    validate_download_host(host)?;
     if url.fragment().is_some() {
         return Err(Error::Url(
             "download URLs must not include fragments".into(),
         ));
     }
     Ok(url)
+}
+
+/// Validate a DNS name, subdomain, or IP address used as a download host.
+///
+/// # Errors
+///
+/// Returns [`Error::Url`] when the host is not a usable download name.
+pub fn validate_download_host(host: &str) -> Result<()> {
+    if host.is_empty() || host.len() > 253 {
+        return Err(Error::Url(
+            "download host must be 1 to 253 characters".into(),
+        ));
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return Err(Error::Url("download host is not a valid DNS name".into()));
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(Error::Url(
+                "download host labels must be 1 to 63 characters".into(),
+            ));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(Error::Url(
+                "download host labels must not start or end with '-'".into(),
+            ));
+        }
+        if !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(Error::Url(
+                "download host may contain only ASCII letters, digits, '.', and '-'".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Return true when `host` is exactly `allowed` or a subdomain of `allowed`.
+#[must_use]
+pub fn host_matches_allowed(host: &str, allowed: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let allowed = allowed.trim_end_matches('.').to_ascii_lowercase();
+    host == allowed || host.ends_with(&format!(".{allowed}"))
+}
+
+/// Require every download URL host to match an assigned host or subdomain.
+///
+/// An empty allow-list accepts any validated HTTPS host.
+///
+/// # Errors
+///
+/// Returns [`Error::Url`] when a URL host is outside the assigned names.
+pub fn enforce_allowed_hosts(urls: &[String], allowed_hosts: &[String]) -> Result<()> {
+    if allowed_hosts.is_empty() {
+        return Ok(());
+    }
+    for allowed in allowed_hosts {
+        validate_download_host(allowed)?;
+    }
+    for raw in urls {
+        let url = validate_https_url(raw)?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| Error::Url("download URL missing host".into()))?;
+        if !allowed_hosts
+            .iter()
+            .any(|allowed| host_matches_allowed(host, allowed))
+        {
+            return Err(Error::Url(format!(
+                "download host {host} is not an assigned subdomain"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn now_unix() -> Result<u64> {
@@ -371,5 +451,15 @@ mod tests {
         let mut spec = sample_spec();
         spec.urls = vec!["http://cdn.example/app.zip".into()];
         assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn accepts_assigned_subdomain_url() {
+        let mut spec = sample_spec();
+        spec.urls = vec!["https://updates.cdn.example/syncbox-1.2.3.zip".into()];
+        spec.validate().unwrap();
+        enforce_allowed_hosts(&spec.urls, &["cdn.example".into()]).unwrap();
+        enforce_allowed_hosts(&spec.urls, &["updates.cdn.example".into()]).unwrap();
+        assert!(enforce_allowed_hosts(&spec.urls, &["other.example".into()]).is_err());
     }
 }

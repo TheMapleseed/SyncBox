@@ -21,7 +21,7 @@ pub struct ClientConfig {
     pub salt: Option<Vec<u8>>,
     /// Path used to persist the last accepted sequence number.
     pub state_path: PathBuf,
-    /// Directory or file path for downloaded artifacts.
+    /// File path for the downloaded artifact.
     pub download_path: PathBuf,
     /// Currently installed sequence number. When `None`, state is loaded from disk.
     pub installed_seq: Option<i64>,
@@ -33,6 +33,8 @@ pub struct ClientConfig {
     pub dht: DhtConfig,
     /// Download settings.
     pub download: DownloadOptions,
+    /// Assigned download hosts and parent domains.
+    pub allowed_hosts: Vec<String>,
 }
 
 /// Publisher-side configuration loaded from KDL.
@@ -48,6 +50,8 @@ pub struct PublisherConfig {
     pub dht: DhtConfig,
     /// Release to publish.
     pub release: ReleaseSpec,
+    /// Assigned download hosts and parent domains.
+    pub allowed_hosts: Vec<String>,
 }
 
 /// Load a client config from a KDL file.
@@ -63,19 +67,37 @@ pub fn load_client_config(path: impl AsRef<Path>) -> Result<ClientConfig> {
     let state_path = optional_string(client, "state-path")?
         .map_or_else(|| PathBuf::from("syncbox-state.kdl"), PathBuf::from);
     let download_path = optional_string(client, "download-path")?
-        .map_or_else(|| PathBuf::from("updates"), PathBuf::from);
+        .map_or_else(|| PathBuf::from("updates/artifact"), PathBuf::from);
     let installed_seq = optional_i64(client, "installed-seq")?;
     let expected_name = optional_string(client, "expected-name")?;
     let expected_channel = optional_string(client, "expected-channel")?;
     let mut download = DownloadOptions::default();
-    if let Some(flag) = optional_bool(client, "http3-fallback")? {
-        download.http3_fallback = flag;
+    if optional_bool(client, "http3-fallback")? == Some(true) {
+        return Err(Error::Config(
+            "downloads are pinned to HTTP/3; remove http3-fallback".into(),
+        ));
     }
+    let allowed_hosts = load_allowed_hosts(client)?;
+    download.allowed_hosts.clone_from(&allowed_hosts);
     if let Some(max_bytes) = optional_u64(client, "max-bytes")? {
         download.max_bytes = max_bytes;
     }
     if let Some(timeout) = optional_u64(client, "timeout-secs")? {
         download.timeout = Duration::from_secs(timeout);
+    }
+    if let Some(retry) = optional_u64(client, "retry-interval-secs")? {
+        download.retry_interval = Duration::from_secs(retry);
+    }
+    if download.timeout.is_zero() {
+        return Err(Error::Config("timeout-secs must be greater than 0".into()));
+    }
+    if download.retry_interval.is_zero() {
+        return Err(Error::Config(
+            "retry-interval-secs must be greater than 0".into(),
+        ));
+    }
+    if download.max_bytes == 0 {
+        return Err(Error::Config("max-bytes must be greater than 0".into()));
     }
     Ok(ClientConfig {
         publisher_key,
@@ -87,6 +109,7 @@ pub fn load_client_config(path: impl AsRef<Path>) -> Result<ClientConfig> {
         expected_channel,
         dht: load_dht(&doc)?,
         download,
+        allowed_hosts,
     })
 }
 
@@ -102,6 +125,11 @@ pub fn load_publisher_config(path: impl AsRef<Path>) -> Result<PublisherConfig> 
     let salt = optional_salt(publisher)?;
     let republish_interval =
         Duration::from_secs(optional_u64(publisher, "republish-interval-secs")?.unwrap_or(3600));
+    if republish_interval.is_zero() {
+        return Err(Error::Config(
+            "republish-interval-secs must be greater than 0".into(),
+        ));
+    }
     let release_node = doc
         .get("release")
         .ok_or_else(|| Error::Config("publisher config missing release node".into()))?;
@@ -127,13 +155,36 @@ pub fn load_publisher_config(path: impl AsRef<Path>) -> Result<PublisherConfig> 
         size: required_u64(release_node, "size")?,
     };
     spec.validate()?;
+    let allowed_hosts = load_allowed_hosts(publisher)?;
+    crate::metadata::enforce_allowed_hosts(&spec.urls, &allowed_hosts)?;
     Ok(PublisherConfig {
         key_path,
         salt,
         republish_interval,
         dht: load_dht(&doc)?,
         release: spec,
+        allowed_hosts,
     })
+}
+
+fn load_allowed_hosts(node: &KdlNode) -> Result<Vec<String>> {
+    let mut hosts = Vec::new();
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            if child.name().value() == "allowed-host" {
+                let host = arg_string(child)?;
+                crate::metadata::validate_download_host(&host)?;
+                hosts.push(host);
+            }
+        }
+    }
+    if hosts.is_empty()
+        && let Some(host) = optional_string(node, "allowed-host")?
+    {
+        crate::metadata::validate_download_host(&host)?;
+        hosts.push(host);
+    }
+    Ok(hosts)
 }
 
 fn read_doc(path: impl AsRef<Path>) -> Result<KdlDocument> {
@@ -164,6 +215,21 @@ fn load_dht(doc: &KdlDocument) -> Result<DhtConfig> {
     }
     if let Some(timeout) = optional_u64(node, "bootstrap-timeout-secs")? {
         config.bootstrap_timeout = Duration::from_secs(timeout);
+    }
+    if let Some(timeout) = optional_u64(node, "lookup-timeout-secs")? {
+        config.lookup_timeout = Duration::from_secs(timeout);
+    }
+    if let Some(retries) = optional_u64(node, "retries")? {
+        config.retries =
+            u32::try_from(retries).map_err(|_| Error::Config("retries is out of range".into()))?;
+    }
+    if let Some(serve) = optional_bool(node, "serve")? {
+        config.serve = serve;
+    }
+    if config.bootstrap_timeout.is_zero() || config.lookup_timeout.is_zero() {
+        return Err(Error::Config(
+            "DHT bootstrap and lookup timeouts must be greater than 0".into(),
+        ));
     }
     Ok(config)
 }
@@ -238,4 +304,46 @@ fn arg_string(node: &KdlNode) -> Result<String> {
                 node.name().value()
             ))
         })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.kdl");
+        std::fs::write(
+            &path,
+            r#"
+client {
+    publisher-key "0000000000000000000000000000000000000000000000000000000000000000"
+    timeout-secs 0
+}
+"#,
+        )
+        .unwrap();
+        let err = load_client_config(&path).unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+    }
+
+    #[test]
+    fn rejects_zero_retry_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.kdl");
+        std::fs::write(
+            &path,
+            r#"
+client {
+    publisher-key "0000000000000000000000000000000000000000000000000000000000000000"
+    retry-interval-secs 0
+}
+"#,
+        )
+        .unwrap();
+        let err = load_client_config(&path).unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+    }
 }

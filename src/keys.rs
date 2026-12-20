@@ -2,8 +2,7 @@
 
 use crate::error::{Error, Result};
 use mainline::SigningKey;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 use zeroize::Zeroize;
 
@@ -81,12 +80,14 @@ impl PublisherKey {
     ///
     /// Returns [`Error::Key`] when the seed is the wrong length.
     pub fn from_seed(seed: &[u8]) -> Result<Self> {
-        let array: [u8; SECRET_KEY_LEN] = seed
+        let mut array: [u8; SECRET_KEY_LEN] = seed
             .try_into()
             .map_err(|_| Error::Key("secret key must be 32 bytes".into()))?;
-        Ok(Self {
+        let key = Self {
             signing: SigningKey::from_bytes(&array),
-        })
+        };
+        array.zeroize();
+        Ok(key)
     }
 
     /// Load a publisher key from disk.
@@ -99,6 +100,7 @@ impl PublisherKey {
     /// Returns [`Error::Key`] or [`Error::Io`] when the file cannot be read or is insecure.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        crate::fsutil::reject_symlink(path)?;
         reject_insecure_permissions(path)?;
         let mut bytes = fs::read(path)?;
         let parsed = parse_secret_bytes(&bytes);
@@ -113,23 +115,16 @@ impl PublisherKey {
     /// Returns [`Error::Io`] when the file cannot be created.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
+        crate::fsutil::reject_symlink(path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path)?;
         let mut seed = self.signing.to_bytes();
-        file.write_all(&seed)?;
-        file.sync_all()?;
+        let written = crate::fsutil::atomic_write(path, &seed);
         seed.zeroize();
+        written?;
         restrict_permissions(path)?;
         Ok(())
     }
@@ -153,9 +148,11 @@ fn parse_secret_bytes(bytes: &[u8]) -> Result<PublisherKey> {
         .map_err(|_| Error::Key("secret key file must be 32 raw bytes or 64 hex chars".into()))?
         .trim();
     if text.len() == SECRET_KEY_LEN * 2 {
-        let decoded = hex::decode(text)
+        let mut decoded = hex::decode(text)
             .map_err(|err| Error::Key(format!("invalid secret key hex: {err}")))?;
-        return PublisherKey::from_seed(&decoded);
+        let key = PublisherKey::from_seed(&decoded);
+        decoded.zeroize();
+        return key;
     }
     Err(Error::Key(
         "secret key file must be 32 raw bytes or 64 hex chars".into(),

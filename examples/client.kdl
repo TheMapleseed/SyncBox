@@ -5,9 +5,11 @@ client {
     expected-channel "stable"
     state-path "syncbox-state.kdl"
     download-path "updates/syncbox.zip"
-    http3-fallback #true
     timeout-secs 120
+    retry-interval-secs 60
     max-bytes 2147483648
+    allowed-host "cdn.example"
+    allowed-host "mirror.example"
 }
 
 dht {

@@ -1,17 +1,12 @@
-//! Local HTTPS download and SHA-256 verification.
+//! Local HTTP/3 download and SHA-256 verification.
 
-#![allow(clippy::expect_used, deprecated)]
+#![allow(clippy::expect_used)]
 
-use rcgen::{CertifiedKey, generate_simple_self_signed};
-use rustls::ServerConfig;
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+mod common;
+
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
 use std::time::Duration;
 use syncbox::{DownloadOptions, Release, TlsConfig, download_release};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
 
 fn artifact() -> Vec<u8> {
     b"syncbox-release-bytes".to_vec()
@@ -31,93 +26,116 @@ fn release_for(url: String, body: &[u8]) -> Release {
     }
 }
 
-async fn spawn_https(body: Vec<u8>) -> (u16, Vec<u8>) {
-    let CertifiedKey { cert, signing_key } =
-        generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).expect("cert");
-    let cert_der = cert.der().to_vec();
-    let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-    let mut server =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("protocols")
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.der().clone()], PrivateKeyDer::Pkcs8(key))
-            .expect("server config");
-    server.alpn_protocols = vec![b"http/1.1".to_vec()];
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    let acceptor = TlsAcceptor::from(Arc::new(server));
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let acceptor = acceptor.clone();
-            let body = body.clone();
-            tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.accept(stream).await else {
-                    return;
-                };
-                let mut buf = vec![0_u8; 1024];
-                let _ = tls.read(&mut buf).await;
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = tls.write_all(header.as_bytes()).await;
-                let _ = tls.write_all(&body).await;
-                let _ = tls.shutdown().await;
-            });
-        }
-    });
-    (port, cert_der)
-}
-
-#[tokio::test]
-async fn downloads_over_https_fallback_and_verifies_hash() {
-    let body = artifact();
-    let (port, cert_der) = spawn_https(body.clone()).await;
-    let url = format!("https://127.0.0.1:{port}/app.zip");
-    let release = release_for(url, &body);
-    let dest = tempfile::NamedTempFile::new().expect("temp");
-    let options = DownloadOptions {
+fn options(cert_der: Vec<u8>) -> DownloadOptions {
+    DownloadOptions {
         tls: TlsConfig {
             extra_roots: vec![cert_der],
         },
-        http3_fallback: true,
         timeout: Duration::from_secs(10),
         max_bytes: 1024,
-    };
-    let artifact = download_release(&release, dest.path(), &options)
+        allowed_hosts: vec!["localhost".into()],
+        retry_interval: Duration::from_secs(60),
+    }
+}
+
+#[tokio::test]
+async fn downloads_over_http3_and_verifies_hash() {
+    let body = artifact();
+    let (port, cert_der) = common::spawn_http3(body.clone());
+    let url = format!("https://localhost:{port}/app.zip");
+    let release = release_for(url, &body);
+    let dest = tempfile::NamedTempFile::new().expect("temp");
+    let artifact = download_release(&release, dest.path(), &options(cert_der))
         .await
         .expect("download");
     let written = std::fs::read(dest.path()).expect("read");
     assert_eq!(written, body);
     assert_eq!(artifact.size, body.len() as u64);
+    assert_eq!(artifact.http_version, "HTTP/3");
 }
 
 #[tokio::test]
 async fn rejects_hash_mismatch() {
     let body = artifact();
-    let (port, cert_der) = spawn_https(body.clone()).await;
-    let url = format!("https://127.0.0.1:{port}/app.zip");
+    let (port, cert_der) = common::spawn_http3(body.clone());
+    let url = format!("https://localhost:{port}/app.zip");
     let mut release = release_for(url, &body);
     release.sha256 = [0xFF; 32];
     let dest = tempfile::NamedTempFile::new().expect("temp");
-    let options = DownloadOptions {
-        tls: TlsConfig {
-            extra_roots: vec![cert_der],
-        },
-        http3_fallback: true,
-        timeout: Duration::from_secs(10),
-        max_bytes: 1024,
-    };
-    let err = download_release(&release, dest.path(), &options)
+    let err = download_release(&release, dest.path(), &options(cert_der))
         .await
         .expect_err("mismatch");
     assert!(matches!(
         err,
         syncbox::Error::Download(_) | syncbox::Error::Integrity(_)
     ));
+}
+
+#[tokio::test]
+async fn rejects_http_redirect() {
+    let body = artifact();
+    let (port, cert_der) = common::spawn_http3_redirect("http://example.invalid/app.zip");
+    let url = format!("https://localhost:{port}/app.zip");
+    let release = release_for(url, &body);
+    let dest = tempfile::NamedTempFile::new().expect("temp");
+    let err = download_release(&release, dest.path(), &options(cert_der))
+        .await
+        .expect_err("http redirect");
+    assert!(matches!(
+        err,
+        syncbox::Error::Download(_) | syncbox::Error::Url(_)
+    ));
+}
+
+#[tokio::test]
+async fn rejects_unassigned_host() {
+    let body = artifact();
+    let (port, cert_der) = common::spawn_http3(body.clone());
+    let url = format!("https://localhost:{port}/app.zip");
+    let release = release_for(url, &body);
+    let dest = tempfile::NamedTempFile::new().expect("temp");
+    let mut opts = options(cert_der);
+    opts.allowed_hosts = vec!["updates.example".into()];
+    let err = download_release(&release, dest.path(), &opts)
+        .await
+        .expect_err("unassigned host");
+    assert!(matches!(err, syncbox::Error::Url(_)));
+}
+
+fn partial_path(dest: &std::path::Path) -> std::path::PathBuf {
+    let mut tmp = dest.as_os_str().to_os_string();
+    tmp.push(".syncbox-partial");
+    std::path::PathBuf::from(tmp)
+}
+
+fn checkpoint_path(dest: &std::path::Path) -> std::path::PathBuf {
+    let mut path = dest.as_os_str().to_os_string();
+    path.push(".syncbox-checkpoint.kdl");
+    std::path::PathBuf::from(path)
+}
+
+#[tokio::test]
+async fn interrupted_download_keeps_checkpoint_and_resumes() {
+    let body = b"syncbox-release-bytes-resume-checkpoint".to_vec();
+    let (port, cert_der) = common::spawn_http3_interrupt_then_range(body.clone(), 12);
+    let url = format!("https://localhost:{port}/app.zip");
+    let release = release_for(url, &body);
+    let dest = tempfile::NamedTempFile::new().expect("temp");
+    let opts = options(cert_der);
+    let err = download_release(&release, dest.path(), &opts)
+        .await
+        .expect_err("interrupted");
+    assert!(matches!(err, syncbox::Error::Download(_)));
+    assert!(err.is_retryable());
+    let partial = std::fs::read(partial_path(dest.path())).expect("partial kept");
+    assert_eq!(partial, body[..12]);
+    assert!(checkpoint_path(dest.path()).exists());
+
+    let artifact = download_release(&release, dest.path(), &opts)
+        .await
+        .expect("resume");
+    assert_eq!(std::fs::read(dest.path()).expect("read"), body);
+    assert_eq!(artifact.size, body.len() as u64);
+    assert!(!partial_path(dest.path()).exists());
+    assert!(!checkpoint_path(dest.path()).exists());
 }

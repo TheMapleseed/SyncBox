@@ -1,21 +1,16 @@
 //! End-to-end publish, discover, download, and rollback protection.
 
-#![allow(clippy::expect_used, deprecated)]
+#![allow(clippy::expect_used)]
 
-use rcgen::{CertifiedKey, generate_simple_self_signed};
-use rustls::ServerConfig;
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+mod common;
+
 use sha2::{Digest, Sha256};
 use std::net::Ipv4Addr;
-use std::sync::Arc;
 use std::time::Duration;
 use syncbox::{
     ClientBuilder, DhtConfig, DownloadOptions, PublisherBuilder, PublisherKey, ReleaseSpec,
     TlsConfig,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
 
 fn test_dht(bootstrap: Vec<String>) -> DhtConfig {
     DhtConfig {
@@ -24,60 +19,19 @@ fn test_dht(bootstrap: Vec<String>) -> DhtConfig {
         bootstrap_timeout: Duration::from_secs(10),
         lookup_timeout: Duration::from_secs(15),
         retries: 3,
+        serve: false,
     }
-}
-
-async fn spawn_https(body: Vec<u8>) -> (u16, Vec<u8>) {
-    let CertifiedKey { cert, signing_key } =
-        generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).expect("cert");
-    let cert_der = cert.der().to_vec();
-    let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-    let mut server =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("protocols")
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.der().clone()], PrivateKeyDer::Pkcs8(key))
-            .expect("server config");
-    server.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    let acceptor = TlsAcceptor::from(Arc::new(server));
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let acceptor = acceptor.clone();
-            let body = body.clone();
-            tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.accept(stream).await else {
-                    return;
-                };
-                let mut buf = vec![0_u8; 1024];
-                let _ = tls.read(&mut buf).await;
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = tls.write_all(header.as_bytes()).await;
-                let _ = tls.write_all(&body).await;
-                let _ = tls.shutdown().await;
-            });
-        }
-    });
-    (port, cert_der)
 }
 
 #[tokio::test]
 async fn publish_discover_download_and_persist_seq() {
     let body = b"e2e-syncbox-artifact".to_vec();
-    let (port, cert_der) = spawn_https(body.clone()).await;
+    let (port, cert_der) = common::spawn_http3(body.clone());
     let testnet = mainline::Testnet::builder(8).build().expect("testnet");
     let key = PublisherKey::from_seed(&[9_u8; 32]).expect("seed");
     let public = key.public_key();
     let dht = test_dht(testnet.bootstrap.clone());
-    let url = format!("https://127.0.0.1:{port}/app.zip");
+    let url = format!("https://localhost:{port}/app.zip");
     let digest: [u8; 32] = Sha256::digest(&body).into();
     let spec = ReleaseSpec {
         name: "syncbox".into(),
@@ -112,9 +66,10 @@ async fn publish_discover_download_and_persist_seq() {
             tls: TlsConfig {
                 extra_roots: vec![cert_der],
             },
-            http3_fallback: true,
             timeout: Duration::from_secs(12),
             max_bytes: 1024,
+            allowed_hosts: vec!["localhost".into()],
+            retry_interval: Duration::from_secs(60),
         })
         .build()
         .await
@@ -127,6 +82,7 @@ async fn publish_discover_download_and_persist_seq() {
         .expect("artifact");
     assert_eq!(std::fs::read(dest.path()).expect("read"), body);
     assert_eq!(artifact.sha256, digest);
+    assert_eq!(artifact.http_version, "HTTP/3");
     assert_eq!(client.installed_seq(), 1);
     assert!(client.update(dest.path()).await.expect("second").is_none());
 }
