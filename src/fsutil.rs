@@ -90,7 +90,11 @@ pub fn open_partial_append(path: &Path) -> Result<File> {
     reject_symlink(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() => Err(Error::Path(path.to_path_buf())),
-        Ok(_) => open_append(path),
+        Ok(meta) => {
+            reject_shared_inode(path, &meta)?;
+            let file = open_append(path)?;
+            finish_open_unshared(file, path)
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => create_download_file(path),
         Err(err) => Err(err.into()),
     }
@@ -109,8 +113,8 @@ pub fn open_read_regular(path: &Path) -> Result<File> {
         Ok(_) => {
             let mut options = OpenOptions::new();
             options.read(true);
-            apply_nofollow(&mut options);
-            Ok(options.open(path)?)
+            apply_file_flags(&mut options);
+            finish_open(options.open(path)?, path)
         }
         Err(err) => Err(err.into()),
     }
@@ -142,16 +146,34 @@ pub fn open_limited(path: &Path, max_bytes: u64) -> Result<File> {
 ///
 /// Returns [`Error::Path`], [`Error::Config`], or [`Error::Io`].
 pub fn read_control_file(path: &Path) -> Result<String> {
-    let mut file = open_limited(path, MAX_CONTROL_FILE_BYTES)?;
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_CONTROL_FILE_BYTES {
+    let file = open_limited(path, MAX_CONTROL_FILE_BYTES)?;
+    read_capped_string(file, path, MAX_CONTROL_FILE_BYTES)
+}
+
+/// Read at most `max_bytes` from `file`, rejecting growth past that cap.
+///
+/// # Errors
+///
+/// Returns [`Error::Config`] or [`Error::Io`].
+pub(crate) fn read_capped(mut file: File, path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    Read::by_ref(&mut file)
+        .take(limit)
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
         return Err(Error::Config(format!(
-            "{} exceeds {MAX_CONTROL_FILE_BYTES} bytes",
+            "{} exceeds {max_bytes} bytes",
             path.display()
         )));
     }
-    Ok(text)
+    Ok(bytes)
+}
+
+fn read_capped_string(file: File, path: &Path, max_bytes: u64) -> Result<String> {
+    let bytes = read_capped(file, path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|_| Error::Config(format!("{} is not valid UTF-8", path.display())))
 }
 
 fn create_exclusive_file(path: &Path, private: bool) -> Result<File> {
@@ -165,7 +187,7 @@ fn create_exclusive_file(path: &Path, private: bool) -> Result<File> {
     }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    apply_nofollow(&mut options);
+    apply_file_flags(&mut options);
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::OpenOptionsExt;
@@ -173,31 +195,55 @@ fn create_exclusive_file(path: &Path, private: bool) -> Result<File> {
     }
     #[cfg(not(unix))]
     let _ = private;
-    Ok(options.open(path)?)
+    finish_open_unshared(options.open(path)?, path)
 }
 
 fn open_append(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.append(true);
-    apply_nofollow(&mut options);
-    Ok(options.open(path)?)
+    apply_file_flags(&mut options);
+    options.open(path).map_err(Into::into)
 }
 
 fn open_write(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.write(true);
-    apply_nofollow(&mut options);
-    Ok(options.open(path)?)
+    apply_file_flags(&mut options);
+    options.open(path).map_err(Into::into)
 }
 
-fn apply_nofollow(options: &mut OpenOptions) {
+fn apply_file_flags(options: &mut OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
     #[cfg(not(unix))]
     let _ = options;
+}
+
+fn apply_dir_flags(options: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(not(unix))]
+    let _ = options;
+}
+
+fn finish_open(file: File, path: &Path) -> Result<File> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::Path(path.to_path_buf()));
+    }
+    Ok(file)
+}
+
+fn finish_open_unshared(file: File, path: &Path) -> Result<File> {
+    let file = finish_open(file, path)?;
+    reject_shared_inode(path, &file.metadata()?)?;
+    Ok(file)
 }
 
 /// Truncate a partial download to the last checkpointed length.
@@ -210,8 +256,9 @@ pub fn truncate_partial(path: &Path, len: u64) -> Result<()> {
     reject_symlink(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() => Err(Error::Path(path.to_path_buf())),
-        Ok(_) => {
-            let file = open_write(path)?;
+        Ok(meta) => {
+            reject_shared_inode(path, &meta)?;
+            let file = finish_open_unshared(open_write(path)?, path)?;
             file.set_len(len)?;
             file.sync_all()?;
             Ok(())
@@ -220,14 +267,48 @@ pub fn truncate_partial(path: &Path, len: u64) -> Result<()> {
     }
 }
 
-/// Reject a destination that is a symlink or a directory.
+/// Reject a regular file that shares its inode with another directory entry.
+///
+/// # Errors
+///
+/// Returns [`Error::Path`] when the file has more than one hard link.
+pub fn reject_shared_inode(path: &Path, meta: &fs::Metadata) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(Error::Path(path.to_path_buf()));
+        }
+    }
+    let _ = (path, meta);
+    Ok(())
+}
+
+/// Restrict an existing regular file to owner-only permissions without following a symlink.
+///
+/// # Errors
+///
+/// Returns [`Error::Path`] or [`Error::Io`] when the file cannot be opened or chmodded.
+pub fn restrict_owner_only(path: &Path) -> Result<()> {
+    let file = open_read_regular(path)?;
+    reject_shared_inode(path, &file.metadata()?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    let _ = file;
+    Ok(())
+}
+
+/// Reject a destination that is a symlink or not a regular file.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Path`] when `path` exists and is not a regular file.
 pub fn reject_non_file_dest(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
             Err(Error::Path(path.to_path_buf()))
         }
         Ok(_) => Ok(()),
@@ -271,7 +352,18 @@ fn sync_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        File::open(parent)?.sync_all()?;
+        open_directory(parent)?.sync_all()?;
     }
     Ok(())
+}
+
+fn open_directory(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    apply_dir_flags(&mut options);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_dir() {
+        return Err(Error::Path(path.to_path_buf()));
+    }
+    Ok(file)
 }

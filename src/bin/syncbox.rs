@@ -1,5 +1,6 @@
 //! Command-line interface for `SyncBox` publishers and clients.
 
+#![forbid(unsafe_code)]
 #![allow(missing_docs)]
 #![allow(clippy::print_stdout)]
 

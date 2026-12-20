@@ -267,15 +267,13 @@ async fn open_http3(
     Http3Session,
     h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
 )> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| Error::Url("download URL missing host".into()))?;
+    let host = download_host(url)?;
     let port = url.port_or_known_default().unwrap_or(443);
-    let addrs = resolve_all(host, port).await?;
+    let addrs = resolve_all(&host, port).await?;
     let mut last_err = Error::Download("quic connect failed".into());
     let mut connected = None;
     for addr in addrs {
-        match connect_http3(addr, host, options).await {
+        match connect_http3(addr, &host, options).await {
             Ok(pair) => {
                 connected = Some(pair);
                 break;
@@ -464,7 +462,11 @@ fn prepare_partial(dest: &Path, tmp: &Path, release: &Release) -> Result<Partial
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
                 return Err(Error::Path(tmp.to_path_buf()));
             }
-            Ok(meta) if meta.len() >= checkpoint.written && checkpoint.written <= release.size => {
+            Ok(meta)
+                if meta.len() >= checkpoint.written
+                    && checkpoint.written <= release.size
+                    && crate::fsutil::reject_shared_inode(tmp, &meta).is_ok() =>
+            {
                 if meta.len() > checkpoint.written {
                     crate::fsutil::truncate_partial(tmp, checkpoint.written)?;
                 }
@@ -608,6 +610,15 @@ fn finish_verified(
 
 fn handshake_timeout(options: &DownloadOptions) -> Duration {
     options.timeout.min(Duration::from_secs(8))
+}
+
+fn download_host(url: &Url) -> Result<String> {
+    match url.host() {
+        Some(url::Host::Domain(host)) => Ok(host.to_owned()),
+        Some(url::Host::Ipv4(addr)) => Ok(addr.to_string()),
+        Some(url::Host::Ipv6(addr)) => Ok(addr.to_string()),
+        None => Err(Error::Url("download URL missing host".into())),
+    }
 }
 
 fn partial_path(dest: &Path) -> PathBuf {

@@ -286,6 +286,32 @@ fn reject_unknown_keys(map: &std::collections::BTreeMap<Vec<u8>, Value>) -> Resu
     Ok(())
 }
 
+fn url_host_name(url: &Url) -> Result<String> {
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            validate_download_host(host)?;
+            Ok(host.to_owned())
+        }
+        Some(url::Host::Ipv4(addr)) => Ok(addr.to_string()),
+        Some(url::Host::Ipv6(addr)) => Ok(addr.to_string()),
+        None => Err(Error::Url("download URLs must include a host".into())),
+    }
+}
+
+fn strip_host_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn normalize_match_host(host: &str) -> String {
+    let host = strip_host_brackets(host).trim_end_matches('.');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.to_string();
+    }
+    host.to_ascii_lowercase()
+}
+
 fn validate_field(label: &str, value: &str) -> Result<()> {
     if value.is_empty() || value.len() > MAX_FIELD_LEN {
         return Err(Error::Metadata(format!(
@@ -321,10 +347,7 @@ pub fn validate_https_url(raw: &str) -> Result<Url> {
             "download URLs must not include credentials".into(),
         ));
     }
-    let Some(host) = url.host_str() else {
-        return Err(Error::Url("download URLs must include a host".into()));
-    };
-    validate_download_host(host)?;
+    url_host_name(&url)?;
     if url.fragment().is_some() {
         return Err(Error::Url(
             "download URLs must not include fragments".into(),
@@ -339,6 +362,7 @@ pub fn validate_https_url(raw: &str) -> Result<Url> {
 ///
 /// Returns [`Error::Url`] when the host is not a usable download name.
 pub fn validate_download_host(host: &str) -> Result<()> {
+    let host = strip_host_brackets(host);
     if host.is_empty() || host.len() > 253 {
         return Err(Error::Url(
             "download host must be 1 to 253 characters".into(),
@@ -376,8 +400,14 @@ pub fn validate_download_host(host: &str) -> Result<()> {
 /// Return true when `host` is exactly `allowed` or a subdomain of `allowed`.
 #[must_use]
 pub fn host_matches_allowed(host: &str, allowed: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let allowed = allowed.trim_end_matches('.').to_ascii_lowercase();
+    let host = normalize_match_host(host);
+    let allowed = normalize_match_host(allowed);
+    if let (Ok(left), Ok(right)) = (
+        host.parse::<std::net::IpAddr>(),
+        allowed.parse::<std::net::IpAddr>(),
+    ) {
+        return left == right;
+    }
     host == allowed || host.ends_with(&format!(".{allowed}"))
 }
 
@@ -397,12 +427,10 @@ pub fn enforce_allowed_hosts(urls: &[String], allowed_hosts: &[String]) -> Resul
     }
     for raw in urls {
         let url = validate_https_url(raw)?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| Error::Url("download URL missing host".into()))?;
+        let host = url_host_name(&url)?;
         if !allowed_hosts
             .iter()
-            .any(|allowed| host_matches_allowed(host, allowed))
+            .any(|allowed| host_matches_allowed(&host, allowed))
         {
             return Err(Error::Url(format!(
                 "download host {host} is not an assigned subdomain"
@@ -461,5 +489,16 @@ mod tests {
         enforce_allowed_hosts(&spec.urls, &["cdn.example".into()]).unwrap();
         enforce_allowed_hosts(&spec.urls, &["updates.cdn.example".into()]).unwrap();
         assert!(enforce_allowed_hosts(&spec.urls, &["other.example".into()]).is_err());
+    }
+
+    #[test]
+    fn accepts_ipv6_download_url() {
+        let mut spec = sample_spec();
+        spec.urls = vec!["https://[::1]/syncbox-1.2.3.zip".into()];
+        spec.validate().unwrap();
+        enforce_allowed_hosts(&spec.urls, &["::1".into()]).unwrap();
+        enforce_allowed_hosts(&spec.urls, &["[::1]".into()]).unwrap();
+        assert!(enforce_allowed_hosts(&spec.urls, &["127.0.0.1".into()]).is_err());
+        assert!(host_matches_allowed("::1", "[::1]"));
     }
 }

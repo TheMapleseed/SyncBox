@@ -1,7 +1,7 @@
 //! Ed25519 publisher keys.
 
 use crate::error::{Error, Result};
-use mainline::SigningKey;
+use ed25519_dalek::SigningKey;
 use std::fs;
 use std::path::Path;
 use zeroize::Zeroize;
@@ -100,14 +100,13 @@ impl PublisherKey {
     /// Returns [`Error::Key`] or [`Error::Io`] when the file cannot be read or is insecure.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let mut file = crate::fsutil::open_limited(path, 4096)?;
+        let file = crate::fsutil::open_limited(path, 4096)?;
+        crate::fsutil::reject_shared_inode(path, &file.metadata()?)?;
         reject_insecure_permissions(&file, path)?;
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut bytes)?;
-        if bytes.len() > 4096 {
-            bytes.zeroize();
-            return Err(Error::Key("secret key file is too large".into()));
-        }
+        let mut bytes = crate::fsutil::read_capped(file, path, 4096).map_err(|err| match err {
+            Error::Config(_) => Error::Key("secret key file is too large".into()),
+            other => other,
+        })?;
         let parsed = parse_secret_bytes(&bytes);
         bytes.zeroize();
         parsed
@@ -130,7 +129,7 @@ impl PublisherKey {
         let written = crate::fsutil::atomic_write(path, &seed);
         seed.zeroize();
         written?;
-        restrict_permissions(path)?;
+        crate::fsutil::restrict_owner_only(path)?;
         Ok(())
     }
 
@@ -180,16 +179,6 @@ fn reject_insecure_permissions(file: &fs::File, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn restrict_permissions(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    let _ = path;
-    Ok(())
-}
-
 /// Normalize an optional BEP 44 salt.
 ///
 /// Empty salts are treated as absent, matching BEP 44.
@@ -217,5 +206,11 @@ mod tests {
         let key = PublisherKey::generate().unwrap();
         let public = key.public_key();
         assert_eq!(PublicKey::from_hex(&public.to_hex()).unwrap(), public);
+    }
+
+    #[test]
+    fn signing_key_zeroizes_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<SigningKey>();
     }
 }

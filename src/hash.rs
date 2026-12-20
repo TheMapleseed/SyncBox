@@ -84,3 +84,25 @@ pub fn sha256_eq(left: &[u8; SHA256_LEN], right: &[u8; SHA256_LEN]) -> bool {
 pub fn sha256_hex(digest: &[u8; SHA256_LEN]) -> String {
     hex::encode(digest)
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let started = std::time::Instant::now();
+        let err = hash_file(&path).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(matches!(err, Error::Path(_)));
+    }
+}

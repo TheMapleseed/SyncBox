@@ -133,3 +133,44 @@ async fn interrupted_download_keeps_checkpoint_and_resumes() {
     assert!(!partial_path(dest.path()).exists());
     assert!(!checkpoint_path(dest.path()).exists());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hardlinked_partial_does_not_mutate_the_other_name() {
+    let body = artifact();
+    let (port, cert_der) = common::spawn_http3(body.clone());
+    let url = format!("https://localhost:{port}/app.zip");
+    let release = release_for(url, &body);
+    let dest = tempfile::NamedTempFile::new().expect("temp");
+    let other = dest.path().with_extension("other");
+    std::fs::write(&other, b"keep-me").expect("other");
+    std::fs::hard_link(&other, partial_path(dest.path())).expect("hard link");
+
+    let artifact = download_release(&release, dest.path(), &options(cert_der))
+        .await
+        .expect("download");
+    assert_eq!(std::fs::read(&other).expect("other read"), b"keep-me");
+    assert_eq!(std::fs::read(dest.path()).expect("read"), body);
+    assert_eq!(artifact.size, body.len() as u64);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn downloads_into_a_symlinked_parent_directory() {
+    let body = artifact();
+    let (port, cert_der) = common::spawn_http3(body.clone());
+    let url = format!("https://localhost:{port}/app.zip");
+    let release = release_for(url, &body);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).expect("real");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    let dest = link.join("app.zip");
+
+    let artifact = download_release(&release, &dest, &options(cert_der))
+        .await
+        .expect("download");
+    assert_eq!(std::fs::read(real.join("app.zip")).expect("read"), body);
+    assert_eq!(artifact.size, body.len() as u64);
+}
