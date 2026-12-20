@@ -100,9 +100,14 @@ impl PublisherKey {
     /// Returns [`Error::Key`] or [`Error::Io`] when the file cannot be read or is insecure.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        crate::fsutil::reject_symlink(path)?;
-        reject_insecure_permissions(path)?;
-        let mut bytes = fs::read(path)?;
+        let mut file = crate::fsutil::open_limited(path, 4096)?;
+        reject_insecure_permissions(&file, path)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        if bytes.len() > 4096 {
+            bytes.zeroize();
+            return Err(Error::Key("secret key file is too large".into()));
+        }
         let parsed = parse_secret_bytes(&bytes);
         bytes.zeroize();
         parsed
@@ -159,11 +164,11 @@ fn parse_secret_bytes(bytes: &[u8]) -> Result<PublisherKey> {
     ))
 }
 
-fn reject_insecure_permissions(path: &Path) -> Result<()> {
+fn reject_insecure_permissions(file: &fs::File, path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(path)?.permissions().mode();
+        let mode = file.metadata()?.permissions().mode();
         if mode & 0o077 != 0 {
             return Err(Error::Key(format!(
                 "secret key {} must not be group- or world-accessible",
@@ -171,7 +176,7 @@ fn reject_insecure_permissions(path: &Path) -> Result<()> {
             )));
         }
     }
-    let _ = path;
+    let _ = (file, path);
     Ok(())
 }
 

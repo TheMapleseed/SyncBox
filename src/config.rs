@@ -7,7 +7,6 @@ use crate::hash::sha256_from_hex;
 use crate::keys::PublicKey;
 use crate::metadata::ReleaseSpec;
 use kdl::{KdlDocument, KdlNode, KdlValue};
-use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -64,6 +63,7 @@ pub fn load_client_config(path: impl AsRef<Path>) -> Result<ClientConfig> {
     let client = child_or_root(&doc, "client")?;
     let publisher_key = PublicKey::from_hex(&required_string(client, "publisher-key")?)?;
     let salt = optional_salt(client)?;
+    crate::keys::normalize_salt(salt.as_deref())?;
     let state_path = optional_string(client, "state-path")?
         .map_or_else(|| PathBuf::from("syncbox-state.kdl"), PathBuf::from);
     let download_path = optional_string(client, "download-path")?
@@ -123,6 +123,7 @@ pub fn load_publisher_config(path: impl AsRef<Path>) -> Result<PublisherConfig> 
     let publisher = child_or_root(&doc, "publisher")?;
     let key_path = PathBuf::from(required_string(publisher, "key-path")?);
     let salt = optional_salt(publisher)?;
+    crate::keys::normalize_salt(salt.as_deref())?;
     let republish_interval =
         Duration::from_secs(optional_u64(publisher, "republish-interval-secs")?.unwrap_or(3600));
     if republish_interval.is_zero() {
@@ -188,7 +189,7 @@ fn load_allowed_hosts(node: &KdlNode) -> Result<Vec<String>> {
 }
 
 fn read_doc(path: impl AsRef<Path>) -> Result<KdlDocument> {
-    let text = fs::read_to_string(path)?;
+    let text = crate::fsutil::read_control_file(path.as_ref())?;
     KdlDocument::parse(&text).map_err(|err| Error::Config(format!("invalid KDL: {err}")))
 }
 

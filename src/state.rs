@@ -25,10 +25,13 @@ pub struct SeenState {
 /// Returns [`Error::Config`] when the state file is malformed.
 pub fn load_state(path: impl AsRef<Path>) -> Result<Option<SeenState>> {
     let path = path.as_ref();
-    if !path.exists() {
-        return Ok(None);
+    crate::fsutil::reject_symlink(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
     }
-    let text = fs::read_to_string(path)?;
+    let text = crate::fsutil::read_control_file(path)?;
     let doc: KdlDocument = text
         .parse()
         .map_err(|err| Error::Config(format!("invalid state KDL: {err}")))?;

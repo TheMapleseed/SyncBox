@@ -131,11 +131,22 @@ impl ClientBuilder {
                 "retry interval must be greater than 0".into(),
             ));
         }
+        if self.download.timeout.is_zero() {
+            return Err(Error::Config(
+                "download timeout must be greater than 0".into(),
+            ));
+        }
+        if self.download.max_bytes == 0 {
+            return Err(Error::Config(
+                "max download size must be greater than 0".into(),
+            ));
+        }
+        let salt = crate::keys::normalize_salt(self.salt.as_deref())?;
         let dht = DhtNode::start(&self.dht).await?;
         Ok(Client {
             dht,
             public_key,
-            salt: self.salt,
+            salt,
             installed_seq,
             state_path: self.state_path,
             download: self.download,

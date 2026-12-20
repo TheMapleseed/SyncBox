@@ -65,10 +65,7 @@ async fn rejects_hash_mismatch() {
     let err = download_release(&release, dest.path(), &options(cert_der))
         .await
         .expect_err("mismatch");
-    assert!(matches!(
-        err,
-        syncbox::Error::Download(_) | syncbox::Error::Integrity(_)
-    ));
+    assert!(matches!(err, syncbox::Error::Integrity(_)));
 }
 
 #[tokio::test]
@@ -81,10 +78,7 @@ async fn rejects_http_redirect() {
     let err = download_release(&release, dest.path(), &options(cert_der))
         .await
         .expect_err("http redirect");
-    assert!(matches!(
-        err,
-        syncbox::Error::Download(_) | syncbox::Error::Url(_)
-    ));
+    assert!(matches!(err, syncbox::Error::Url(_)));
 }
 
 #[tokio::test]

@@ -109,11 +109,24 @@ pub async fn download_release(
     }
 
     let mut errors = Vec::new();
+    let mut last_error = None;
+    let mut retryable_failure = false;
     for url in &release.urls {
         match download_one(url, dest, release, options).await {
             Ok(artifact) => return Ok(artifact),
-            Err(err) => errors.push(format!("{url}: {err}")),
+            Err(err) => {
+                if err.is_retryable() {
+                    retryable_failure = true;
+                }
+                errors.push(format!("{url}: {err}"));
+                last_error = Some(err);
+            }
         }
+    }
+    if (!retryable_failure || release.urls.len() == 1)
+        && let Some(err) = last_error
+    {
+        return Err(err);
     }
     Err(Error::Download(format!(
         "all download URLs failed: {}",
@@ -571,8 +584,9 @@ fn finish_verified(
     url: &str,
     http_version: String,
 ) -> Result<VerifiedArtifact> {
+    verify_partial_file(tmp, release)?;
     crate::fsutil::sync_path(tmp)?;
-    fs::rename(tmp, dest)?;
+    crate::fsutil::replace_file(tmp, dest)?;
     crate::fsutil::sync_path(dest)?;
     let (digest, size) = crate::hash::hash_file(dest)?;
     if size != release.size || !sha256_eq(&digest, &release.sha256) {

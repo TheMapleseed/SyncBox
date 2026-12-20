@@ -2,7 +2,6 @@
 
 use crate::error::{Error, Result};
 use sha2::{Digest, Sha256};
-use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use subtle::ConstantTimeEq;
@@ -14,14 +13,10 @@ pub const SHA256_LEN: usize = 32;
 ///
 /// # Errors
 ///
-/// Returns [`Error::Io`] when the file cannot be read, or [`Error::Path`] when it is not a regular file.
+/// Returns [`Error::Io`] when the file cannot be read, or [`Error::Path`] when it is a symlink or not a regular file.
 pub fn hash_file(path: impl AsRef<Path>) -> Result<([u8; SHA256_LEN], u64)> {
     let path = path.as_ref();
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_file() {
-        return Err(Error::Path(path.to_path_buf()));
-    }
-    let file = File::open(path)?;
+    let file = crate::fsutil::open_read_regular(path)?;
     let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut buf = vec![0_u8; 16 * 1024];
@@ -44,14 +39,10 @@ pub fn hash_file(path: impl AsRef<Path>) -> Result<([u8; SHA256_LEN], u64)> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Io`] when the file cannot be read, or [`Error::Path`] when it is not a regular file.
+/// Returns [`Error::Io`] when the file cannot be read, or [`Error::Path`] when it is a symlink or not a regular file.
 pub fn hash_file_hasher(path: impl AsRef<Path>) -> Result<(Sha256, u64)> {
     let path = path.as_ref();
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_file() {
-        return Err(Error::Path(path.to_path_buf()));
-    }
-    let file = File::open(path)?;
+    let file = crate::fsutil::open_read_regular(path)?;
     let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut buf = vec![0_u8; 16 * 1024];

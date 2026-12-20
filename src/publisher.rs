@@ -70,11 +70,12 @@ impl PublisherBuilder {
         let Some(key) = self.key else {
             return Err(Error::Config("publisher signing key is required".into()));
         };
+        let salt = crate::keys::normalize_salt(self.salt.as_deref())?;
         let dht = DhtNode::start(&self.dht).await?;
         Ok(Publisher {
             dht,
             key,
-            salt: self.salt,
+            salt,
             last_item: None,
         })
     }
